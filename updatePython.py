@@ -173,7 +173,7 @@ class UpdatePython(UpdateExts, Annotate):
         if 'version' in pkg['meta']:
             version = pkg['meta']['version']
         else:
-            print(f'no version info! for {pkg['name']}')
+            print(f"no version info! for {pkg['name']}")
         for ver in project['releases'][version]:
             if 'packagetype' in ver and ver['packagetype'] == 'sdist':
                 pkg['meta']['url'] = ver['url']

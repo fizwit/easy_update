@@ -6,6 +6,7 @@ authors = [
 maintainers = [
     {name = "John Dey"},
 ]
+requires-python = ">=3.9"
 description = """Update language extension versions for EasyBuild easyconfig files. Used
 for modify easyconfigs with `exts_defaultclass` of PythonPackage or RPackage updating the 
 version field of the `exts_list`.
