@@ -102,7 +102,7 @@ class FrameWork:
             with open(file_name, "r") as f:
                 code = f.read()
         except IOError as err:
-            logging.debug("Error reading %s: %s" % (file_name, err))
+            logging.error("Error reading %s: %s" % (file_name, err))
             sys.exit(1)
 
         # Define a safe execution environment
@@ -231,6 +231,9 @@ class FrameWork:
             ['foss-2023a', 'GCCcore-12.3.0', 'GCC-12.3.0', 'gompi-2023a', 'gfbf-2023a'],
             ['foss-2023b', 'GCCcore-13.2.0', 'GCC-13.2.0', 'gompi-2023b', 'gfbf-2023b'],
             ['foss-2024a', 'GCCcore-13.3.0', 'GCC-13.3.0', 'gompi-2024a', 'gfbf-2024a'],
+            ['foss-2025a', 'GCCcore-14.2.0', 'GCC-14.2.0', 'gompi-2025a', 'gfbf-2025a'],
+            ['foss-2025b', 'GCCcore-14.3.0', 'GCC-14.3.0', 'gompi-2025b', 'gfbf-2025b'],
+            ['foss-2026.1', 'GCCcore-15.2.0', 'GCC-15.2.0', 'gompi-2026.1', 'gfbf-2026.1'],
         ]
         tc_versions = {
             '8.2.0': toolchains[0], '2019a': toolchains[0],
@@ -244,6 +247,9 @@ class FrameWork:
             '12.3.0': toolchains[8], '2023a': toolchains[8],
             '13.2.0': toolchains[9], '2023b': toolchains[9],
             '13.3.0': toolchains[10], '2024a': toolchains[10],
+            '14.2.0': toolchains[11], '2025a': toolchains[11],
+            '14.3.0': toolchains[12], '2025b': toolchains[12],
+            '15.2.0': toolchains[13], '2026.1': toolchains[13],
         }
         prefix = dep[0] + '-' + dep[1]
         if (len(dep)) == 4 and dep[3] == 'SYSTEM':
@@ -251,7 +257,8 @@ class FrameWork:
             return [dep_filenames]
         tc_version = self.toolchain['version']
         if tc_version not in tc_versions:
-            ('Could not figure out what toolchain you are using.')
+            logging.error('Unknown toolchain version: %s-%s. Add it to build_dep_filename() in framework.py',
+                          self.toolchain['name'], tc_version)
             sys.exit(1)
         dep_filenames = []
         for tc in tc_versions[tc_version]:
@@ -363,13 +370,13 @@ class FrameWork:
         logging.debug("name: %s version: %s body: >%s<", pkg["name"], pkg["version"],
                       self.code[self.ptr_head:self.ptr_head+20])
         self.rewrite_extension_name(pkg)
-        orig_string = f"'{pkg['orig_version']}', "
+        orig_string = f"'{pkg['orig_version']}'"
         orig_ver_index = self.code[self.ptr_head:].find(orig_string)
         if orig_ver_index == -1:
             logging.error("No version found for %s body: %s",
                           pkg['name'], self.code[self.ptr_head:self.ptr_head+20])
             sys.exit(1)
-        new_version = f"'{pkg['version']}', "
+        new_version = f"'{pkg['version']}'"
         self.out.write(new_version)
         self.ptr_head += len(orig_string)
         self.remove_checksum()
