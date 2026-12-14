@@ -1,77 +1,32 @@
-#!/usr/bin/env python
+#!/usr/bin/env python3
 
-import re
 import os
 import sys
-import shutil
-import argparse
 import types
-import requests
+import re
 import logging
 from templates import TEMPLATE_CONSTANTS
 from constants import EASYCONFIG_CONSTANTS
+from updatePython import add_to_python_dep_exts
 
-""" 1.0.4 Nov, 2022
-    - no long try to guess the language by reading the EasyConfig. Lang must
-      be speicified as a command line argument.
-    - remove "detect_language"
-    - only call "framework" if an EasyConfig needs updating
-    - use "templates.py" from EasyBuild Framework
-
-    1.0.3 Dec 16, 2020 (Beethoven's 250th birthday)
-    R does not have an easyblock, so don't check for one.
-
-    1.0.2 Nov 21, 2020
-    Fix issue with not being able to read Python dependancies for minimal toolchain.
-    Python-3.7.3-foss-2019b.eb should be Python-3.7.4-GCCcore-8.3.0.eb
-
-    Require EasyBuild to be loaded. Use "eb" path to find easybuild/easyconfigs
-
-    <find_easyconfig> now supports a list of paths, $PWD plus EasyBuild easyconfig path
-    search easyconfig asumes slphabet soup of directory names.
-    ie: SciPy-bundle-2020.06-foss-2020a-Python-3.8.2.eb will be search for in the directory: s/SciPy-bundle
-    <build_dep_filename> now supports a list of file names based on minimal toolchain
-
-    add logging.debug()
-
-    1.0.1 Aug, 15, 2019
-    fix search_dependencies
-    For the case of reading Python dependancies, conver the
-    case of 'Biopython-1.74-foss-2016b-Python-3.7.4'
-    Search dependcies for versionsuffix == '-Python-%(pyver)s'
-    add dep_exts are exts_list from dependent packages
-
-    - remove the variable dep_eb
-    - All to resolve dependancie in the FrameWork, FrameWork only
-      needs a single argument. It had three.
-
-    1.0.0 July 8, 2019
-    framework.py becomes seperate package. Share code
-    between easy_update and easy_annotate
-
-    Read exts_list for R and Python listed in dependencies.
 """
+    framework.py provides functionality to parse EasyConfig files.
+"""
+logger = logging.getLogger()
 
-__version__ = '1.0.4'
+__version__ = '1.0.5'
 __maintainer__ = 'John Dey jfdey@fredhutch.org'
-__date__ = 'Nov 2, 2022'
+__date__ = 'Oct 10, 2024'
 
-logging.basicConfig(format='%(levelname)s [%(filename)s:%(lineno)-4d] %(message)s',
-    level=logging.WARN)
 
 class FrameWork:
     """provide access to EasyBuild Config file variables
     name, version, toolchain, eb.exts_list, dependencies, modulename, biocver,
-    methods:
-        print_update()
     """
-    def __init__(self, args, easyconfig, lang):
-        if args.debug:
-            logging.getLogger().setLevel(logging.DEBUG)
-            logging.debug('debug enabled')
+    def __init__(self, easyconfig, verbose, no_dependencies):
         self.easyconfig = easyconfig
-        self.lang = lang
-        self.verbose = args.verbose
+        self.verbose = verbose
+        self.language = None
         self.code = None
         self.pyver = None
         self.rver = None
@@ -81,42 +36,55 @@ class FrameWork:
         self.ptr_head = 0
         self.modulename = None
         self.dep_exts = []
-
+        self.exts_list = []
+        self.base_paths = []
         self.find_easyconfig_paths(easyconfig)
         logging.debug("EasyConfig search paths: {}".format(self.base_paths))
 
         # update EasyConfig exts_list
+        self.eb_header = self.build_eb_header_constant()
 
         eb = self.parse_eb(easyconfig, primary=True)
-        self.exts_list = eb.exts_list
+        if 'exts_list' in eb.__dict__:
+            self.exts_list = eb.exts_list
+        else:
+            self.exts_list = None
         self.toolchain = eb.toolchain
         self.name = eb.name
         self.version = eb.version
-        self.interpolate = {'name': eb.name, 'namelower': eb.name.lower(),
-                            'version': eb.version,
-                            'pyver': None,
-                            'rver': None,
+        self.pyver = self.rver = None
+        self.find_language_version(eb)
+        self.interpolate = {'name': self.name,
+                            'namelower': self.name.lower(),
+                            'version': self.version,
+                            'pyver': self.pyver,
+                            'rver': self.rver,
+                            'javaver': "",
                             'cudaver': ""}
-        try:
-            self.defaultclass = eb.exts_defaultclass
-        except AttributeError:
-            self.defaultclass = None
-        self.search_dependencies(eb)
-        try:
-            self.versionsuffix = eb.versionsuffix % self.interpolate
-        except AttributeError:
-            self.versionsuffix = ""
 
+        if self.language in ['R', 'Python'] and 'versionsuffix' in eb.__dict__:
+            self.versionsuffix = eb.versionsuffix % self.interpolate
+        else:
+            self.versionsuffix = None
+        if self.language == 'R' and self.rver is None:
+            print('== R EasyConfig without version')
+        elif self.language == 'Python' and self.pyver is None:
+            print(f"== Python EasyConfig with no pyver {self.name}-{self.version}")
+        # search for dependencies
+        if no_dependencies:
+            return
+        if 'dependencies' in eb.__dict__:
+            self.search_dependencies(eb.dependencies)
+        else:
+            logging.warn('No dependencies defined! for: %s-%s', self.name, self.version)
+            self.dependencies = None
         self.modulename = eb.name + '-' + eb.version
         self.modulename += '-' + eb.toolchain['name']
         self.modulename += '-' + eb.toolchain['version']
-        self.modulename += self.versionsuffix
-        logging.debug('modulename: {}'.format(self.modulename))
-        self.dependencies = None
-        try:
-            self.dependencies = eb.dependencies
-        except AttributeError:
-            logging.warn('WARNING: no dependencies defined!')
+        if self.versionsuffix:
+            self.modulename += self.versionsuffix
+        logging.debug('modulename: %s' % self.modulename)
+        
         try:
             self.biocver = eb.local_biocver
         except AttributeError:
@@ -129,11 +97,6 @@ class FrameWork:
         constants that are not defined within the EasyConfig file.  Add
         undefined constants to <header>. Copy templates.py from EasyBuild
         """
-        header = ''
-        for constant in TEMPLATE_CONSTANTS:
-            header += '{} = "{}"\n'.format(constant[0], constant[1])
-        for constant in EASYCONFIG_CONSTANTS:
-            header += '{} = "{}"\n'.format(constant, EASYCONFIG_CONSTANTS[constant][1])
         eb = types.ModuleType("EasyConfig")
         try:
             with open(file_name, "r") as f:
@@ -141,21 +104,74 @@ class FrameWork:
         except IOError as err:
             logging.debug("Error reading %s: %s" % (file_name, err))
             sys.exit(1)
+
+        # Define a safe execution environment
+        safe_locals = eb.__dict__
         try:
-            exec(header + code, eb.__dict__)
+            exec(self.eb_header + code, safe_locals)
         except Exception as err:
-            logging.error("interperting EasyConfig error: %s" % err)
+            logging.error('interperting %s EasyConfig error: %s', file_name, err)
+            fname = os.path.basename(file_name)[:-3]
+            with open(fname + '.err', "w") as f:
+                code = f.write(self.eb_header + code)
             sys.exit(1)
         if primary:     # save original text of source code
             self.code = code
-
-        # R module might have been installed without extensions.
-        # Start with an empty list if it is the case.
-        if 'exts_list' not in eb.__dict__:
-            eb.exts_list = []
-
         return eb
 
+    def find_language_version(self, eb):
+        """
+            find the language and version from the EasyConfig file 
+        """
+        if 'easyblock' not in eb.__dict__:
+            self.easyblock = None
+        else:
+            self.easyblock = eb.easyblock
+        if 'exts_defaultclass' not in eb.__dict__:
+            self.exts_defaultclass = None
+        else:
+            self.exts_defaultclass = eb.exts_defaultclass        
+        if (eb.name == 'Python' or
+            (self.easyblock == 'PythonBundle' or self.easyblock == 'PythonPackage') or
+            (self.exts_defaultclass == 'PythonPackage')):
+            self.language = 'Python'
+            self.py_module_name = None
+            if 'exts_default_options' in eb.__dict__ and 'modulename' in eb.exts_default_options:
+                self.py_module_name = eb.exts_default_options['modulename']
+            if 'options' in eb.__dict__ and 'modulename' in eb.options:
+                self.py_module_name = eb.options['modulename']
+            if self.name == 'Python':
+                self.pyver = eb.version
+            else:
+                for dep in eb.dependencies:
+                    if dep[0] == 'Python':
+                        self.pyver = dep[1]
+                        break
+            if self.pyver is None and 'local_pyshortver' in eb.__dict__:
+                # only used for pyvips
+                self.pyver = eb.local_pyshortver
+        elif eb.name == 'R' or self.easyblock == 'RPackage' or self.exts_defaultclass == 'RPackage':
+            self.language = 'R'
+            if self.name == 'R':
+                self.easyblock = 'R'
+                self.rver = eb.version
+            else:
+                for dep in eb.dependencies:
+                    if dep[0] == 'R':
+                        self.rver = dep[1]
+                        break
+        else:
+            self.language = None
+
+    def build_eb_header_constant(self):
+        """ build a string of constants from the EasyConfig file
+        """
+        header = ''
+        for constant in TEMPLATE_CONSTANTS:
+            header += f'{constant[0]} = "{constant[1]}"\n'
+        for constant in EASYCONFIG_CONSTANTS:
+            header += f'{constant} = "{EASYCONFIG_CONSTANTS[constant]}"\n'
+        return header
 
     def find_easyconfig_paths(self, filename):
         """find the paths to EasyConfigs, search within the path given by the easyconfig
@@ -164,21 +180,24 @@ class FrameWork:
         userPath = os.path.expanduser(filename)
         fullPath = os.path.abspath(userPath)
         (head, tail) = os.path.split(fullPath)
-        self.base_paths = []
+        local_path = None
         while tail:
             if 'easyconfigs' in tail:
-                self.base_paths.append(os.path.join(head, tail))
-                logging.debug('local path to easyconfigs: {}'.format(self.base_paths[-1]))
-                break 
+                local_path = os.path.join(head, tail)
+                self.base_paths.append(local_path)
+                logging.debug('local path to easyconfigs: {}'.format(local_path))
+                break
             (head, tail) = os.path.split(head)
-        eb_path = os.getenv('EBROOTEASYBUILD') 
-        if eb_path:
-            self.base_paths.append(os.path.join(eb_path, 'easybuild/easyconfigs'))
-        else:
-            sys.stderr.writelines('Could not find path to EasyBuild, EasyBuild module must be loaded')
+        if local_path is None:
+            logging.error('You are not working in an EB repository, Quiting because I can not find dependancies.')
             sys.exit(1)
-        logging.debug('easyconfig search paths: {}'.format(eb_path))
-
+        eb_root = os.getenv('EBROOTEASYBUILD')
+        if eb_root is None:
+            logging.error('$EBROOTEASYBUILD environment variable must be defined.')
+            sys.exit(1)
+        else:
+            self.base_paths.append(os.path.join(eb_root, 'easybuild/easyconfigs'))
+        logging.debug("easyconfig search paths: %s", self.base_paths)
 
     def find_easyconfig(self, name, easyconfigs):
         """ search base_paths for easyconfig filename """
@@ -186,20 +205,19 @@ class FrameWork:
         first_letter = easyconfigs[0][0].lower()
         for easyconfig in easyconfigs:
             for ec_dir in self.base_paths:
-                narrow = ec_dir + '/' + first_letter + '/' + name
-                logging.debug('find_easyconfig: search for {} in {} '.format(easyconfig, narrow))
-                for r,d,f in os.walk(narrow):
+                narrow = os.path.join(ec_dir, first_letter, name)
+                logging.debug('find_easyconfig: search for %s in %s ', easyconfig, narrow)
+                for root,d,f in os.walk(narrow):
                     for filename in f:
                         if filename == easyconfig:
-                            found = os.path.join(r,filename)
+                            found = os.path.join(root,filename)
                             return found
         return None
 
-
-    def build_dep_filename(self, eb, dep):
+    def build_dep_filename(self, dep):
         """build a list of possible filenames from a dependency object.
            This is a Hack for minimal toolchain support
-           Only supports foss toolchains 
+           Only supports foss toolchains
         """
         toolchains = [
             ['fosscuda-2019a', 'foss-2019a', 'GCCcore-8.2.0'],
@@ -208,8 +226,11 @@ class FrameWork:
             ['fosscuda-2020b', 'foss-2020b', 'GCCcore-10.2.0', 'GCC-10.2.0', 'gompi-2020b'],
             ['fosscuda-2021a', 'foss-2021a', 'GCCcore-10.3.0', 'GCC-10.3.0', 'gompi-2021a'],
             ['foss-2021b', 'GCCcore-11.2.0', 'GCC-11.2.0', 'gompi-2021b'],
+            ['foss-2022a', 'GCCcore-11.3.0', 'GCC-11.3.0', 'gompi-2022a'],
             ['foss-2022b', 'GCCcore-12.2.0', 'GCC-12.2.0', 'gompi-2022b', 'gfbf-2022b'],
             ['foss-2023a', 'GCCcore-12.3.0', 'GCC-12.3.0', 'gompi-2023a', 'gfbf-2023a'],
+            ['foss-2023b', 'GCCcore-13.2.0', 'GCC-13.2.0', 'gompi-2023b', 'gfbf-2023b'],
+            ['foss-2024a', 'GCCcore-13.3.0', 'GCC-13.3.0', 'gompi-2024a', 'gfbf-2024a'],
         ]
         tc_versions = {
             '8.2.0': toolchains[0], '2019a': toolchains[0],
@@ -218,55 +239,51 @@ class FrameWork:
             '10.2.0': toolchains[3], '2020b': toolchains[3],
             '10.3.0': toolchains[4], '2021a': toolchains[4],
             '11.2.0': toolchains[5], '2021b': toolchains[5],
-            '12.2.0': toolchains[6], '2022b': toolchains[6],
-            '12.3.0': toolchains[7], '2023a': toolchains[7],
+            '11.3.0': toolchains[6], '2022a': toolchains[6],
+            '12.2.0': toolchains[7], '2022b': toolchains[7],
+            '12.3.0': toolchains[8], '2023a': toolchains[8],
+            '13.2.0': toolchains[9], '2023b': toolchains[9],
+            '13.3.0': toolchains[10], '2024a': toolchains[10],
         }
         prefix = dep[0] + '-' + dep[1]
+        if (len(dep)) == 4 and dep[3] == 'SYSTEM':
+            dep_filenames = prefix + '.eb'
+            return [dep_filenames]
         tc_version = self.toolchain['version']
         if tc_version not in tc_versions:
-            sys.stderr.writelines('Could not figure out what toolchain you are using.')
+            ('Could not figure out what toolchain you are using.')
             sys.exit(1)
         dep_filenames = []
         for tc in tc_versions[tc_version]:
-            dep_filenames.append('{}-{}.eb'.format(prefix, tc))
+            if len(dep) == 3:
+                versionsuffix = dep[2] % self.interpolate
+                dep_filenames.append('{}-{}{}.eb'.format(prefix, tc, versionsuffix))
+            else:
+                dep_filenames.append('{}-{}.eb'.format(prefix, tc))
         return dep_filenames
 
-
-    def search_dependencies(self, eb):
+    def search_dependencies(self, dependencies):
         """ inspect dependencies for R and Python easyconfigs,
         if found add the exts_list to the list of dependent
         exts  <dep_exts>
         """
-        try:
-            dependencies = eb.dependencies
-        except NameError:
-            return None
+        if self.verbose:
+            print('== searching dependencies')
         for dep in dependencies:
-            if self.lang == 'Python' and self.pyver is None and dep[0] == 'Python':
-                self.interpolate['pyver'] = dep[1]
-                self.pyver = dep[1]
-            if self.lang == 'R' and self.rver is None and dep[0] == 'R':
-                self.interpolate['rver'] = dep[1]
-                self.rver = dep[1]
-            dep_filenames = self.build_dep_filename(eb, dep)
-            logging.debug('dependency file name: {}'.format(dep_filenames))
-            easyconfig_filename = self.find_easyconfig(dep[0], dep_filenames)
-            if not easyconfig_filename:
+            dep_filenames = self.build_dep_filename(dep)
+            easyconfig_path = self.find_easyconfig(dep[0], dep_filenames)
+            if not easyconfig_path:
                 print('== dependency Not Found: {}'.format(dep_filenames[0]))
                 continue
+            logging.debug('dependency file name: %s', dep_filenames)
+            dep_eb = self.parse_eb(str(easyconfig_path), False)
+            if self.language == 'Python':
+                add_to_python_dep_exts(dep_eb, easyconfig_path, self.dep_exts)
+            elif self.language == 'R':
+                if 'exts_list' in dep_eb.__dict__:
+                    self.dep_exts.extend(dep_eb.exts_list)
             if self.verbose:
-                print('== reading dependcy: {}'.format(os.path.basename(easyconfig_filename)))
-            dep_eb = self.parse_eb(str(easyconfig_filename), False)
-            # Histroicly easyblock PythonPackage does not have an exts_list
-            # The filename is the name of the Python Library
-            if hasattr(dep_eb, 'easyblock') and dep_eb.easyblock == 'PythonBundle':
-                self.dep_exts.extend([(dep_eb.name, dep_eb.version, 'Module')])
-                logging.debug('== adding dep {} {}'.format(dep_eb.name, dep_eb.version))
-            if 'exts_list' in dep_eb.__dict__:
-                self.dep_exts.extend(dep_eb.exts_list)
-                if self.verbose:
-                    print('== adding dependices: {}'.format(os.path.basename(easyconfig_filename)))
-
+                print('== adding dependencies: {}'.format(os.path.basename(easyconfig_path)))
 
     def check_eb_package_name(self, filename):
         """" check that easybuild filename matches package name
@@ -274,27 +291,29 @@ class FrameWork:
         """
         eb_name = os.path.basename(filename)[:-3]
         if eb_name != self.modulename:
-            sys.stderr.write("Warning: file name does not match easybuild " +
-                             "module name\n"),
-        if eb_name != self.modulename:
-            sys.stderr.write("   file name: %s\n module name: %s\n" % (
-                eb_name, self.modulename))
+            logging.info("Warning: file name does not match easybuild module name.")
+            logging.info("   file name: %s\n module name: %s", eb_name, self.modulename)
 
     def write_chunk(self, indx):
         self.out.write(self.code[self.ptr_head:indx])
         self.ptr_head = indx
 
-    def rewrite_extension(self, pkg):
-        name = pkg['name']
-        name_indx = self.code[self.ptr_head:].find(name)
-        name_indx += self.ptr_head + len(name) + 1
-        indx = self.code[name_indx:].find("'") + name_indx + 1
-        self.write_chunk(indx)
-        self.out.write("%s'" % pkg['version'])
-        self.ptr_head = self.code[self.ptr_head:].find("'") + self.ptr_head + 1
-        indx = self.code[self.ptr_head:].find('),') + self.ptr_head + 3
-        self.write_chunk(indx)
-
+    def remove_checksum(self):
+        """ remove checksum from exts_list entry
+        if the version is updated, the checksum is no longer valid
+        """
+        # print(f"== removing checksum from {self.code[self.ptr_head:self.ptr_head+20]}")
+        checksum_pattern = r"\s*'checksums':\s*\['[a-zA-Z0-9]{64}'\],.*"
+        end_index = self.code[self.ptr_head:].find('),') + self.ptr_head + 3
+        if end_index == -1:
+            logging.error("No checksum found in exts_list entry")
+            sys.exit(1)
+        if "'checksums':" not in self.code[self.ptr_head:end_index]:
+            self.write_chunk(end_index)
+        else:
+            new_body = re.sub(checksum_pattern, '', self.code[self.ptr_head:end_index])
+            self.out.write(new_body)
+            self.ptr_head = end_index
 
     def output_module(self, lang, pkg):
         """write exts_list entry
@@ -322,39 +341,72 @@ class FrameWork:
             output = "('{}', '{}),".format(pkg['name'], pkg['version'])
         return output
 
-    def print_update(self, lang, exts_list):
+    def rewrite_extension_name(self, pkg):
+        """ rewrite exts_list 'name' without change """
+        target = f"'{pkg['name']}', "
+        logging.debug("target: %s body: %s", target, self.code[self.ptr_head:self.ptr_head+50])
+        name_index = self.code[self.ptr_head:].find(target)
+        if name_index == -1:
+            logging.error('No name found for %s', pkg['name'])
+            sys.exit(1)
+        self.write_chunk(name_index+self.ptr_head+len(target))
+        # self.ptr_head += len(target)
+
+    def rewrite_extension(self, pkg):
+        """ rewrite exts_list entry without change """
+        self.rewrite_extension_name(pkg)
+        end_index = self.code[self.ptr_head:].find('),')
+        self.write_chunk(self.ptr_head+end_index+3)
+
+    def update_extension(self, pkg):
+        """ rewrite exts_list entry with updated version """
+        logging.debug("name: %s version: %s body: >%s<", pkg["name"], pkg["version"],
+                      self.code[self.ptr_head:self.ptr_head+20])
+        self.rewrite_extension_name(pkg)
+        orig_string = f"'{pkg['orig_version']}', "
+        orig_ver_index = self.code[self.ptr_head:].find(orig_string)
+        if orig_ver_index == -1:
+            logging.error("No version found for %s body: %s",
+                          pkg['name'], self.code[self.ptr_head:self.ptr_head+20])
+            sys.exit(1)
+        new_version = f"'{pkg['version']}', "
+        self.out.write(new_version)
+        self.ptr_head += len(orig_string)
+        self.remove_checksum()
+
+    def print_update(self, lang, exts_processed):
         """ this needs to be re-written in a Pythonesque manor
         if module name matches extension name then skip
         """
-        indx = self.code.find('exts_list')
-        indx += self.code[indx:].find('[')
-        indx += self.code[indx:].find('\n') + 1
-        self.write_chunk(indx)
+        indx = self.code.find('exts_list = [\n')
+        self.write_chunk(indx + 14)
 
-        for extension in exts_list:
+        for extension in exts_processed:
+            ptr = self.ptr_head
+            logging.debug("extension: %s body: %s", extension['name'], self.code[ptr:ptr+32])
             name = extension['name']
             if 'action' not in extension:
-                sys.stderr.write('No action: %s\n' % name)
-                extension['action'] = 'keep'
-
+                logging.error('No action for library %s', name)
+                sys.exit(1)
             if lang.lower() == lang:
                 # special case for bundles, if "name" is used in exts_list
                 indx = self.code[self.ptr_head:].find('),') + 2
                 indx += self.ptr_head
                 self.write_chunk(indx)
-            elif extension['from'] == 'base':  # base library with no version
-                indx = self.code[self.ptr_head:].find(name)
-                indx += self.ptr_head + len(name) + 2
+            elif extension['from'] == 'base':  # R base library with no version
+                indx = self.code[self.ptr_head:].find(f"'{name}',")
+                indx += self.ptr_head + len(name) + 3
                 self.write_chunk(indx)
-            elif extension['action'] in ['keep', 'update']:
+            elif extension['action'] == 'keep':
                 self.rewrite_extension(extension)
-            elif extension['action'] == 'duplicate':
-                print('Duplicate: %s' % name)
-                name_indx = self.code[self.ptr_head:].find(name)
-                name_indx += self.ptr_head + len(name)
+            elif extension['action'] == 'update':
+                self.update_extension(extension)
+            elif extension['action'] in ['processed', 'duplicate', 'reordered']:
+                print(f"== extension {name} is {extension['action']}, skipping")
+                name_indx = self.code[self.ptr_head:].find(f"'{name}', ")
+                name_indx += self.ptr_head + len(name) + 4
                 indx = self.code[name_indx:].find('),') + name_indx + 3
                 self.ptr_head = indx
-                continue
             elif extension['action'] in ['add', 'dep']:
                 output = self.output_module(lang, extension)
                 self.out.write("%s\n" % output)

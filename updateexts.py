@@ -1,65 +1,14 @@
-#!/usr/bin/env python
-
-import re
-import os
-import sys
-import argparse
-import imp
-import requests
-from framework import FrameWork
-# from pprint import pprint
-# from pprint import pformat
+#!/usr/bin/env python3
 
 """
-EasyUpdate performs package version updating for EasyBuild
-easyconfig files. Automates the the updating of version information for R,
-Python and bundles that extend R and Python. Package version information
-is updated for modules in exts_list. Use language specific APIs for resolving
-current version for each package.
+   updateexts.py
+   EasyUpdate performs package version updating for EasyBuild
+   easyconfig files. Automates the updating of version information for R,
+   Python and bundles that extend R and Python. Package version information
 """
 
-""" Release Notes
-2.0.7 Aug 15, 2019 framework is a module, remove from this file. Update
-    to use new features of Framwork which were added to support easy_annotate.
-
-2.0.6 July 9, 2019 easy_anotate read dependinces, add framework, pep8 issues
-2.0.5 July 8, 2019 Only one flag for debugging metadata '--meta'.
-    Used with --verbose all Metadata is output from Pypi. Try to fix package
-    counter. Why was R Bioconductor broken?
-2.0.4 Python issues, fixed bugs, but still not perfect
-2.0.3 more issues with Pypi
-2.0.2 fixed issue: could not open easyconfig if it was not in the present
-   working directory.
-2.0.1 2019.03.08 improve parse_pypi_requires to remove 'dev', 'tests' and
-   'docs' related dependencies. Dependencies for pytest when fom 173 packages
-   to 27. --Meta and --tree have been added as options to help with debugging
-   Python dependencies.
-
-2.0.0 2019-02-26 New feature to resolve dependent packages
-   for R and Python bundles. Read exts_list for R and Python listed in
-    dependencies. Refactor code into Two major classes: FrameWork and
-    UpdateExts. Rename subclasses for for R and Python: UpdateR UpdatePython.
-    This will help with migration into the EB FrameWork.
-    Fix bug with pkg_update counter
-
-1.3.2 2018-12-19 follow "LinkingTo" for BioConductor packages
-   reported by Maxime Boissonneault
-
-1.3.1 2018-11-28 fix bugs with pypi
-  easy_update was adding incorrect package names from requests_dist.
-  Verify package names and update easyconfig with name corrections.
-  Package names from pypi.requests_dist are not always correct.
-  Pypi package names are changing from dashes to underscores
-   ipython-genutils -> ipython_genutils
-   jupyter-core -> jupyter_core
-   jipython-genutils -> ipython_genutils
-   pyncacl -> PyNaCl
-
-1.3.0 July 2018
-  update to use pypi.org JSON API
-  Project API:  GET /pypi/<project_name>/json
-  Release API: GET /pypi/<project_name>/<version>/json
-"""
+import logging
+logger = logging.getLogger()
 
 __version__ = '2.0.7'
 __maintainer__ = 'John Dey jfdey@fredhutch.org'
@@ -69,115 +18,59 @@ __date__ = 'Aug 15, 2019'
 class UpdateExts:
     """
     """
-    def __init__(self, args, eb):
+    def __init__(self, verbose, eb):
         """
         """
-        self.verbose = args.verbose
-        self.debug = False
-        try:
-            self.meta = args.meta
-        except AttributeError:
-            self.meta = None
-        try:
-            self.search_pkg = args.search_pkg
-        except AttributeError:
-            self.search_pkg = None
+        self.verbose = verbose
+        self.language = eb.language
         self.ext_counter = 0
-        self.pkg_update = 0
+        self.pkg_updated = 0
         self.pkg_new = 0
         self.pkg_duplicate = 0
+        self.pkg_reordered = 0
         self.indent_n = 4
         self.indent = ' ' * self.indent_n
         self.ext_list_len = 1
-        self.dep_exts = list()
-        self.checking = list()  # pytest -> attrs -> pytest
-        self.depend_exclude = list()
+        self.dep_exts = eb.dep_exts
+        self.checking = list()  # prevent infinite loops while resolving dependencies
         self.exts_processed = list()
-
-        for exten in eb.dep_exts:
-            if isinstance(exten, tuple):
-                if len(exten) > 2 and 'modulename' in exten[2] and exten[2]['modulename']:
-                    name = exten[2]['modulename']
-                else:
-                    name = exten[0]
-            else:
-                name = exten
-            self.dep_exts.append(name)
         self.exts_orig = eb.exts_list
         self.interpolate = {'name': eb.name, 'namelower': eb.name.lower(),
-                                'version': eb.version}
-
-    def is_processed(self, pkg):
-        """ check if package has been previously processed
-            if package exists AND is in the original exts_lists
-                Mark as 'duplicate'
-        updated July 2018
-        """
-        name = pkg['name']
-        found = False
-        if name.casefold() in (ext.casefold() for ext in self.dep_exts):
-            found = True
-        elif name in self.checking:
-            found = True
-        else:
-            for p_pkg in self.exts_processed:
-                if 'spec' in p_pkg and 'modulename' in p_pkg['spec']:
-                    modulename = p_pkg['spec']['modulename']
-                else:
-                    modulename = ''
-                if (str(name) == str(p_pkg['name'])) or (name == modulename):
-                    found = True
-                    break
-        if found:
-            if not pkg['from']:
-                pkg['action'] = 'duplicate'
-                self.pkg_duplicate += 1
-                self.ext_counter -= 1
-                self.processed(pkg)
-                if self.verbose:
-                    self.print_status(pkg)
-                    return True
-        return found
+                            'version': eb.version}
+        self.name = eb.name
+        self.version = eb.version
+        self.dep_exts_list = [sub_list[0] for sub_list in self.dep_exts]
 
     def processed(self, pkg):
-        """ save Processed packages
-        save a normalize version of package name to <exts_search> for Python
-        updated July 2018
         """
-        pkg['processed'] = True
-        pkg2 = dict(pkg)
-        self.exts_processed.append(pkg2)
+            Save package name to list of Processed packages.
+        """
+        dup_pkg = dict(pkg)
+        if pkg['action'] == 'add':
+            self.ext_counter += 1
+        self.exts_processed.append(dup_pkg)
 
     def print_status(self, pkg):
         """ print one line status for each package if --verbose
         updated July 2018
         """
         if pkg['action'] == 'update':
-            version = '{} -> {}'.format(pkg['orig_ver'], pkg['version'])
+            version = f"{pkg['orig_version']} -> {pkg['version']}"
         elif pkg['action'] == 'add':
-            version = '{} from {}'.format(pkg['version'], pkg['from'])
+            from_pkg, method = pkg['from']
+            version = f"{pkg['version']} {method} from {from_pkg}"
         else:
             version = pkg['version']
         name = pkg['name']
-        action = '(%s)' % pkg['action']
+        action = f"({pkg['action']})"
+        merge = name + ' : ' + version
         if len(name) > 25 and len(name) + len(version) < 53:
-            merge = name + ' : ' + version
-            print('{:53} {:>12} [{}, {}]'.format(merge, action,
-                      self.ext_list_len, self.ext_counter))
+            print(f"{merge:53} {action:>12} [{self.ext_list_len}, {self.ext_counter}]")
         elif len(version) > 25 and len(name) + len(version) < 53:
-            merge = name + ' : ' + version
-            print('{:>53} {:>12} [{}, {}]'.format(merge, action,
-                      self.ext_list_len, self.ext_counter))
+            print(f"{merge:>53} {action:>12} [{self.ext_list_len}, {self.ext_counter}]")
         else:
-            tmpl = '{:>25} : {:<25} {:>12} [{}, {}]'
-            print(tmpl.format(name, version, action,
-                      self.ext_list_len, self.ext_counter))
-
-    def print_meta(self, info):
-        """ print meta data from CRAN or Pypi
-        :param info: dict
-        """
-        pass
+            tmpl = f"{name:>25} : {version:<25} {action:>12} [{self.ext_list_len}, {self.ext_counter}]"
+            print(tmpl)
 
     def check_package(self, pkg):
         """query package authority [Pypi, CRAN, Bio] to get the latest version
@@ -193,14 +86,13 @@ class UpdateExts:
           - 'add'; new package
           - 'keep'; no update required
           - 'update'; version change
-          - 'duplicate' package appears twice
+          - 'processed' package appears twice
+          - 'deplicate' package is a dependency of another package
           - 'remove' not compatible, wrong OS, not supported version
         """
-        if self.debug:
-            sys.stderr.write('check_package: {} from: {}\n'.format(pkg['name'], pkg['from']))
+        logging.debug('check_package: %s from: %s', pkg['name'], pkg['from'])
         if self.is_processed(pkg):
             return
-        self.checking.append(pkg['name'])
         status = self.get_package_info(pkg)
         if status in ["error", 'not found']:
             if pkg['from'] is None:
@@ -208,64 +100,72 @@ class UpdateExts:
                 self.processed(pkg)
                 return
             else:
-                msg = " Warning: {} is dependency from {}, but can't be found!"
-                print(msg.format(pkg['name'],pkg['from']))
+                logging.warning(" Warning: %s is dependency from %s, but can't be found!",
+                                pkg['name'], pkg['from'])
                 return
-        if status == 'remove':
-            msg = " removing {} "
-            pkg['action'] = 'remove'
-            self.processed(pkg)
-            print(msg.format(pkg['name']))
-            return
 
-        if 'version' in pkg['meta']:
-            version = pkg['meta']['version']
+        if pkg['from']:
+            pkg['action'] = 'add'
+            self.pkg_new += 1
+            self.ext_counter += 1
         else:
-            version = pkg['version']
-        if pkg['version'] == version:
-            pkg['action'] = 'keep'
-        else:
-            pkg['orig_ver'] = pkg['version']
-            pkg['version'] = pkg['meta']['version']
-            if pkg['from'] is None:
+            if pkg['orig_version'] is None:
+                pkg['action'] = 'keep'
+            else:
                 pkg['action'] = 'update'
-                self.pkg_update += 1
+                self.pkg_updated += 1
                 if len(pkg) == 3:
                     if 'checksums' in pkg[2]:
-                        del pkd[2]['checksums']
-            else:
-                if self.debug:
-                    print('check_package - add {} from {}'.format(pkg['name'],pkg['from']))
-                pkg['action'] = 'add'
-                self.pkg_new += 1
-
+                        del pkg[2]['checksums']
         if 'requires' in pkg['meta'] and pkg['meta']['requires'] is not None:
-            if self.debug:
-                sys.stderr.write('%s: %s\n' % (pkg['name'], pkg['meta']['requires']))
-            for depend in pkg['meta']['requires']:
+            self.checking.append(pkg['name'])
+            logging.debug('%s: requires: %s', pkg['name'], pkg['meta']['requires'])
+            for depend, method in pkg['meta']['requires']:
                 if depend not in self.depend_exclude:
                     dep_pkg = {'name': depend,
-                               'from': pkg['name'],
+                               'from': [pkg['name'], method],
                                'version': 'x',
                                'spec': {}, 'meta': {}, 'level': pkg['level']+1}
                     self.check_package(dep_pkg)
         self.processed(pkg)
-        if self.search_pkg:
-            output = self.output_module(pkg)
-            print(output)
         if self.verbose:
             self.print_status(pkg)
-        if self.meta:
-            self.print_meta(pkg['meta'])
-        if pkg['action'] == 'add':
-            self.ext_counter += 1
+
+    def is_processed(self, pkg):
+        """ 
+        check if package has been previously processed
+        if package exists AND is in the original exts_lists Mark as 'duplicate'
+        if package exists AND is in the exts_processed list Mark as 'processed'
+        """
+        action = None
+        name = pkg['name']
+        normalized_name = self.normalize_name(name)
+        if name in self.dep_exts_list:
+            action = 'duplicate'
+        elif normalized_name in self.exts_processed or (normalized_name in self.exts_processed_normalized):
+            action = 'processed'
+
+        if not action and name in self.checking:
+            action = 'reordered'
+            self.pkg_reordered += 1
+        if action:
+            if pkg['from'] is None:
+                pkg['action'] = action
+                self.pkg_duplicate += 1
+                self.ext_counter -= 1
+                pkg['action'] = action
+                if self.verbose:
+                    self.print_status(pkg)
+            return True
+        else:
+            return False
 
     def updateexts(self):
         """Loop through exts_list and check which packages need to be updated.
         this is an external method for the class
         """
+        print(f"== Updating {self.language} extensions for {self.name} {self.version}")
         self.ext_list_len = len(self.exts_orig)
-        print("how many are there? {}".format(self.ext_list_len))
         for ext in self.exts_orig:
             self.ext_counter += 1
             if isinstance(ext, tuple):
@@ -276,18 +176,34 @@ class UpdateExts:
                        'level': 0, 'meta': {}}
                 if len(ext) > 2:
                     pkg['spec'] = ext[2]
+                else:
+                    pkg['spec'] = {}
                 pkg['meta'] = {}
                 self.check_package(pkg)
             else:
-                self.processed({'name': ext, 'from': 'base'})
+                pkg = {'name': ext, 'from': 'base', 'action': 'keep'}
+            if self.language == 'Python':
+                self.check_download_filename(pkg)
+            if pkg['action'] in ['processed', 'duplicate', 'reordered']:
+                self.processed(pkg)
+
         if self.verbose:
             self.stats()
 
+    def printDotGraph(self, dotGraph):
+        print(f"digraph {self.name} {{")
+        print(f"{self.name};")
+        for p in dotGraph.keys():
+            print(f'"{p}";')
+        for p in dotGraph.keys():
+            print(f'"{self.name}" -> "{p}";')
+            for dep, method in dotGraph[p]['meta']['requires']:
+                print(f'"{p}" -> "{dep}";')
+        print("}")
+
     def stats(self):
-        sys.stderr.write("Updated Packages: %d\n" % self.pkg_update)
-        sys.stderr.write("New Packages: %d\n" % self.pkg_new)
-        sys.stderr.write("Dropped Packages: %d\n" % self.pkg_duplicate)
-
-    def get_package_info(self, pkg):
-        pass
-
+        print(f"== Updated Packages: {self.pkg_updated}")
+        print(f"== New Packages: {self.pkg_new}")
+        print(f"== Dropped Packages: {self.pkg_duplicate}")
+        print(f"== Reordered Packages: {self.pkg_reordered}")
+        print(f"== Total Packages: {self.ext_list_len}")
